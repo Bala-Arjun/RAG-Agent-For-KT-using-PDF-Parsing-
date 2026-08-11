@@ -2,7 +2,17 @@ import os
 import shutil
 import uvicorn
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from typing import TypedDict
+
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    HTTPException,
+)
+
+from fastapi.responses import HTMLResponse
+
 from langserve import add_routes
 
 from pydantic import BaseModel, Field
@@ -17,11 +27,14 @@ from langchain_community.vectorstores import FAISS
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from langchain_core.documents import Document
 from langchain_core.runnables import RunnableLambda
+from langchain_core.documents import Document
 
-from langgraph.graph import StateGraph, START, END
-from typing import TypedDict
+from langgraph.graph import (
+    StateGraph,
+    START,
+    END,
+)
 
 
 # ============================================================
@@ -32,7 +45,7 @@ GOOGLE_API_KEY = os.environ["GOOGLE_API_KEY"]
 
 
 # ============================================================
-# 2. GEMINI MODEL
+# 2. GEMINI 2.5 FLASH
 # ============================================================
 
 llm = ChatGoogleGenerativeAI(
@@ -53,14 +66,14 @@ embeddings = GoogleGenerativeAIEmbeddings(
 
 
 # ============================================================
-# 4. GLOBAL VECTOR STORE
+# 4. VECTOR STORE
 # ============================================================
 
 vector_store = None
 
 
 # ============================================================
-# 5. PDF UPLOAD DIRECTORY
+# 5. UPLOAD DIRECTORY
 # ============================================================
 
 UPLOAD_DIR = "uploads"
@@ -69,33 +82,48 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 # ============================================================
-# 6. PDF PROCESSING
+# 6. PROCESS PDF
 # ============================================================
 
 def process_pdf(pdf_path: str):
 
     global vector_store
 
+    # -------------------------
     # Load PDF
+    # -------------------------
+
     loader = PyPDFLoader(pdf_path)
 
     documents = loader.load()
 
     if not documents:
-        raise ValueError("PDF contains no readable text.")
+        raise ValueError(
+            "The PDF does not contain readable text."
+        )
 
-    # Split PDF into chunks
+    # -------------------------
+    # Split into chunks
+    # -------------------------
+
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=150,
     )
 
-    chunks = text_splitter.split_documents(documents)
+    chunks = text_splitter.split_documents(
+        documents
+    )
 
     if not chunks:
-        raise ValueError("Could not create chunks from PDF.")
+        raise ValueError(
+            "Could not create chunks from the PDF."
+        )
 
+    # -------------------------
     # Create FAISS vector store
+    # -------------------------
+
     vector_store = FAISS.from_documents(
         documents=chunks,
         embedding=embeddings,
@@ -121,7 +149,7 @@ class RAGState(TypedDict):
 
 
 # ============================================================
-# 8. RETRIEVE NODE
+# 8. RETRIEVAL NODE
 # ============================================================
 
 def retrieve(state: RAGState):
@@ -129,23 +157,39 @@ def retrieve(state: RAGState):
     global vector_store
 
     if vector_store is None:
+
         return {
-            "context": "No PDF has been uploaded yet."
+            "context": ""
         }
 
     question = state["question"]
+
+    # Retrieve the 4 most relevant chunks
 
     documents = vector_store.similarity_search(
         question,
         k=4,
     )
 
-    context = "\n\n".join(
-        [
-            f"Page {doc.metadata.get('page', 'unknown') + 1}:\n"
+    context_parts = []
+
+    for doc in documents:
+
+        page_number = doc.metadata.get(
+            "page",
+            "unknown"
+        )
+
+        if isinstance(page_number, int):
+            page_number += 1
+
+        context_parts.append(
+            f"Page {page_number}:\n"
             f"{doc.page_content}"
-            for doc in documents
-        ]
+        )
+
+    context = "\n\n".join(
+        context_parts
     )
 
     return {
@@ -154,7 +198,7 @@ def retrieve(state: RAGState):
 
 
 # ============================================================
-# 9. GENERATE NODE
+# 9. GENERATION NODE
 # ============================================================
 
 def generate(state: RAGState):
@@ -163,27 +207,39 @@ def generate(state: RAGState):
 
     context = state["context"]
 
+    if not context:
+
+        return {
+            "answer":
+            "Please upload a PDF before asking questions."
+        }
+
     prompt = f"""
 You are a helpful PDF question-answering assistant.
 
 Answer the user's question ONLY using the information
-contained in the provided PDF context.
+contained in the PDF context below.
 
-Do not use outside knowledge.
+Do NOT use outside knowledge.
 
-If the answer cannot be found in the PDF, say:
+If the answer cannot be found in the PDF, respond exactly:
 
-"I could not find the answer in the uploaded PDF."
+I could not find the answer in the uploaded PDF.
 
-PDF CONTEXT:
--------------------------
+PDF CONTEXT
+==============================
+
 {context}
--------------------------
+
+==============================
 
 USER QUESTION:
+
 {question}
 
-Provide a clear and concise answer.
+==============================
+
+Give a clear and concise answer.
 """
 
     response = llm.invoke(prompt)
@@ -199,30 +255,36 @@ Provide a clear and concise answer.
 
 graph_builder = StateGraph(RAGState)
 
+
 graph_builder.add_node(
     "retrieve",
     retrieve,
 )
+
 
 graph_builder.add_node(
     "generate",
     generate,
 )
 
+
 graph_builder.add_edge(
     START,
     "retrieve",
 )
 
+
 graph_builder.add_edge(
     "retrieve",
     "generate",
 )
 
+
 graph_builder.add_edge(
     "generate",
     END,
 )
+
 
 rag_graph = graph_builder.compile()
 
@@ -239,7 +301,7 @@ class RAGInput(BaseModel):
 
 
 # ============================================================
-# 12. LANGSERVE FORMATTER
+# 12. FORMAT INPUT
 # ============================================================
 
 def format_input(x):
@@ -260,7 +322,7 @@ def format_input(x):
 
 
 # ============================================================
-# 13. EXTRACT FINAL ANSWER
+# 13. EXTRACT OUTPUT
 # ============================================================
 
 def extract_output(result):
@@ -283,24 +345,55 @@ rag_chain = (
 
 
 # ============================================================
-# 15. FASTAPI APPLICATION
+# 15. FASTAPI
 # ============================================================
 
 app = FastAPI(
     title="PDF RAG Agent",
-    description="LangGraph RAG Agent for answering questions from uploaded PDFs",
+    description=(
+        "LangGraph RAG Agent that reads uploaded PDFs "
+        "and answers questions using the PDF content."
+    ),
     version="1.0",
 )
 
 
 # ============================================================
-# 16. PDF UPLOAD ENDPOINT
+# 16. HOME PAGE
+# ============================================================
+
+@app.get("/")
+def home():
+
+    return {
+        "message": "PDF RAG Agent is running.",
+        "upload": "/upload",
+        "user_interface": "/ui",
+        "rag_endpoint": "/rag",
+        "documentation": "/docs",
+        "playground": "/rag/playground/",
+    }
+
+
+# ============================================================
+# 17. PDF UPLOAD ENDPOINT
 # ============================================================
 
 @app.post("/upload")
 async def upload_pdf(
     file: UploadFile = File(...)
 ):
+
+    # -------------------------
+    # Check file
+    # -------------------------
+
+    if not file.filename:
+
+        raise HTTPException(
+            status_code=400,
+            detail="No file was selected."
+        )
 
     if not file.filename.lower().endswith(".pdf"):
 
@@ -309,27 +402,51 @@ async def upload_pdf(
             detail="Only PDF files are supported."
         )
 
+    # -------------------------
+    # Save PDF
+    # -------------------------
+
+    safe_filename = os.path.basename(
+        file.filename
+    )
+
     file_path = os.path.join(
         UPLOAD_DIR,
-        file.filename,
+        safe_filename,
     )
 
     try:
 
-        with open(file_path, "wb") as buffer:
+        with open(
+            file_path,
+            "wb"
+        ) as buffer:
 
             shutil.copyfileobj(
                 file.file,
                 buffer,
             )
 
-        result = process_pdf(file_path)
+        # -------------------------
+        # Process PDF
+        # -------------------------
+
+        result = process_pdf(
+            file_path
+        )
 
         return {
-            "message": "PDF uploaded and processed successfully.",
-            "filename": file.filename,
-            "pages": result["pages"],
-            "chunks": result["chunks"],
+            "message":
+            "PDF uploaded and processed successfully.",
+
+            "filename":
+            safe_filename,
+
+            "pages":
+            result["pages"],
+
+            "chunks":
+            result["chunks"],
         }
 
     except Exception as e:
@@ -341,7 +458,7 @@ async def upload_pdf(
 
 
 # ============================================================
-# 17. LANGSERVE RAG ENDPOINT
+# 18. LANGSERVE ROUTE
 # ============================================================
 
 add_routes(
@@ -352,23 +469,460 @@ add_routes(
 
 
 # ============================================================
-# 18. HEALTH CHECK
+# 19. SIMPLE WEB INTERFACE
 # ============================================================
 
-@app.get("/")
-def home():
+@app.get(
+    "/ui",
+    response_class=HTMLResponse
+)
+async def rag_ui():
 
-    return {
-        "message": "PDF RAG Agent is running.",
-        "upload_endpoint": "/upload",
-        "rag_endpoint": "/rag",
-        "docs": "/docs",
-        "playground": "/rag/playground/",
+    return """
+<!DOCTYPE html>
+
+<html>
+
+<head>
+
+    <title>PDF RAG Agent</title>
+
+    <meta
+        name="viewport"
+        content="width=device-width, initial-scale=1"
+    >
+
+    <style>
+
+        body {
+
+            font-family:
+                Arial,
+                sans-serif;
+
+            max-width:
+                900px;
+
+            margin:
+                40px auto;
+
+            padding:
+                20px;
+
+            background:
+                #f5f5f5;
+        }
+
+
+        h1 {
+
+            color:
+                #333;
+
+        }
+
+
+        .card {
+
+            background:
+                white;
+
+            padding:
+                25px;
+
+            margin-top:
+                20px;
+
+            border-radius:
+                10px;
+
+            box-shadow:
+                0 2px 8px
+                rgba(0,0,0,0.1);
+
+        }
+
+
+        input[type="file"] {
+
+            margin-top:
+                10px;
+
+        }
+
+
+        input[type="text"] {
+
+            width:
+                95%;
+
+            padding:
+                12px;
+
+            margin-top:
+                10px;
+
+            border:
+                1px solid #ccc;
+
+            border-radius:
+                6px;
+
+        }
+
+
+        button {
+
+            padding:
+                10px 18px;
+
+            border:
+                none;
+
+            border-radius:
+                6px;
+
+            background:
+                #4f46e5;
+
+            color:
+                white;
+
+            cursor:
+                pointer;
+
+            margin-top:
+                12px;
+
+        }
+
+
+        button:hover {
+
+            background:
+                #3730a3;
+
+        }
+
+
+        #status {
+
+            margin-top:
+                15px;
+
+            font-weight:
+                bold;
+
+        }
+
+
+        #answer {
+
+            margin-top:
+                20px;
+
+            padding:
+                15px;
+
+            background:
+                #f0fdf4;
+
+            border-radius:
+                8px;
+
+            white-space:
+                pre-wrap;
+
+            line-height:
+                1.6;
+
+        }
+
+
+        .loading {
+
+            color:
+                #555;
+
+        }
+
+    </style>
+
+</head>
+
+
+<body>
+
+
+    <h1>
+        📄 PDF RAG Agent
+    </h1>
+
+
+    <div class="card">
+
+        <h2>
+            1. Upload your PDF
+        </h2>
+
+        <p>
+            Select a PDF and upload it to the RAG system.
+        </p>
+
+
+        <input
+            type="file"
+            id="pdfFile"
+            accept=".pdf"
+        >
+
+
+        <br>
+
+
+        <button
+            onclick="uploadPDF()"
+        >
+            Upload PDF
+        </button>
+
+
+        <div id="status"></div>
+
+    </div>
+
+
+
+    <div class="card">
+
+        <h2>
+            2. Ask a question
+        </h2>
+
+        <p>
+            Ask anything related to the uploaded PDF.
+        </p>
+
+
+        <input
+            type="text"
+            id="question"
+            placeholder="Example: What is this document about?"
+        >
+
+
+        <br>
+
+
+        <button
+            onclick="askQuestion()"
+        >
+            Ask Question
+        </button>
+
+
+        <div id="answer">
+        </div>
+
+    </div>
+
+
+
+<script>
+
+
+async function uploadPDF() {
+
+    const fileInput =
+        document.getElementById(
+            "pdfFile"
+        );
+
+
+    const status =
+        document.getElementById(
+            "status"
+        );
+
+
+    if (!fileInput.files.length) {
+
+        status.innerText =
+            "❌ Please select a PDF first.";
+
+        return;
+
     }
 
 
+    const formData =
+        new FormData();
+
+
+    formData.append(
+        "file",
+        fileInput.files[0]
+    );
+
+
+    status.innerText =
+        "⏳ Uploading and processing PDF...";
+
+
+    try {
+
+        const response =
+            await fetch(
+                "/upload",
+                {
+                    method:
+                        "POST",
+
+                    body:
+                        formData
+                }
+            );
+
+
+        const data =
+            await response.json();
+
+
+        if (!response.ok) {
+
+            status.innerText =
+                "❌ Error: " +
+                data.detail;
+
+            return;
+
+        }
+
+
+        status.innerText =
+            "✅ PDF processed successfully. " +
+            "Pages: " +
+            data.pages +
+            " | Chunks: " +
+            data.chunks;
+
+    }
+
+
+    catch (error) {
+
+        status.innerText =
+            "❌ Upload failed: " +
+            error;
+
+    }
+
+}
+
+
+
+async function askQuestion() {
+
+    const question =
+        document.getElementById(
+            "question"
+        ).value;
+
+
+    const answer =
+        document.getElementById(
+            "answer"
+        );
+
+
+    if (!question.trim()) {
+
+        answer.innerText =
+            "❌ Please enter a question.";
+
+        return;
+
+    }
+
+
+    answer.innerText =
+        "⏳ Searching the PDF and generating answer...";
+
+
+    try {
+
+        const response =
+            await fetch(
+                "/rag/invoke",
+                {
+
+                    method:
+                        "POST",
+
+                    headers:
+                        {
+                            "Content-Type":
+                                "application/json"
+                        },
+
+                    body:
+                        JSON.stringify({
+
+                            input:
+                                {
+                                    input:
+                                        question
+                                }
+
+                        })
+
+                }
+            );
+
+
+        const data =
+            await response.json();
+
+
+        if (!response.ok) {
+
+            answer.innerText =
+                "❌ Error: " +
+                JSON.stringify(data);
+
+            return;
+
+        }
+
+
+        answer.innerText =
+            data.output;
+
+    }
+
+
+    catch (error) {
+
+        answer.innerText =
+            "❌ Request failed: " +
+            error;
+
+    }
+
+}
+
+
+</script>
+
+
+</body>
+
+</html>
+"""
+
+
 # ============================================================
-# 19. RUN SERVER
+# 20. RUN SERVER
 # ============================================================
 
 if __name__ == "__main__":
@@ -376,9 +930,10 @@ if __name__ == "__main__":
     port = int(
         os.environ.get(
             "PORT",
-            8000,
+            8000
         )
     )
+
 
     uvicorn.run(
         app,
