@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+langserve
+langchain
+langchain-core
+langchain-community
+langchain-google-genai
+langchain-text-splitters
+langgraph
+faiss-cpu
+pypdf
+python-multipart
+pydantic
+sse-starlette
